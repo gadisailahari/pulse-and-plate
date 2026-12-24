@@ -66,6 +66,7 @@ NHANES 2017-2018 (CDC/NCHS); USDA FNDDS 2017-2018 (USDA ARS); guideline passages
 - **Patient data:** a plan opens only for the signed-in patient it belongs to, or the browser that made it.
 - **Staff routes:** one Care Hub sign-in (ID and PIN, 8-hour token). Everyone else gets a plain 404. With no settings, they stay closed.
 - **Accounts:** 6 to 8 digit PINs, stored hashed; lockout after wrong tries; changing the PIN signs out other devices.
+- **Rating study:** a rater ID works only with the private code staff make for it (Review page, Rating study tab). Codes are stored hashed.
 - **Forms:** every field has a type, range and length limit. Pages escape what people type.
 - **Limits:** per-visitor rate limits, request size limits, and only our own site may call the API from a browser.
 - **Secrets:** kept in environment variables, never in the code. `.env` files are git-ignored.
