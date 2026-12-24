@@ -8,9 +8,9 @@ from app import main, security, plan_routes as PR, plan_db
 SITE = "https://site.test"
 PROFILE = dict(main.SCENARIOS[1]["profile"])
 STAFF = [("GET", p) for p in ("/assessments", "/assessments/1", "/usability-reviews", "/usability-summary", "/plan/status", "/review/pending", "/study/status",
-         "/study/summary", "/selftest", "/selftest/export", "/clinician/requests", "/clinician/patients", "/clinician/patient/1", "/eval/config", "/eval/frozen",
+         "/study/summary", "/study/raters", "/selftest", "/selftest/export", "/clinician/requests", "/clinician/patients", "/clinician/patient/1", "/eval/config", "/eval/frozen",
          "/eval/status", "/eval/export.csv", "/hub/tasks", "/hub/summary", "/hub/patients", "/hub/patients/1", "/hub/doctors", "/hub/db/tables", "/hub/db/patients", "/hub/db/patients/csv")]
-STAFF += [("POST", p) for p in ("/review/1", "/study/generate", "/clinician/requests/1/answer", "/benchmark", "/eval/freeze", "/eval/start",
+STAFF += [("POST", p) for p in ("/review/1", "/study/generate", "/study/raters", "/clinician/requests/1/answer", "/benchmark", "/eval/freeze", "/eval/start",
           "/hub/tasks/x/done", "/hub/tasks/x/reopen", "/hub/requests/1/answer", "/hub/plans/1/review")]
 PUBLIC = {"/health", "/assess", "/scenarios", "/usability-review", "/plan", "/chat", "/feedback", "/plan/{plan_id}", "/study/task", "/ratings",
           "/checkin", "/ask-clinician", "/ask-clinician/{rid}", "/diet/parse", "/diet/search", "/hub/login"}
@@ -147,3 +147,28 @@ def test_only_our_site_may_call_and_headers_are_set(c):
 def test_rate_limit(c):
     codes = [c.get("/scenarios").status_code for _ in range(21)]
     assert codes[-1] == 429 and codes[0] == 200
+
+
+def test_only_the_rater_can_see_or_change_their_ratings(c):
+    staff = {"X-Admin-Key": "test-admin-key-123"}
+    plan_db.save_study_item("CODE1", "s", "p", "template", "plan text", None, None, "template", 0)
+    make = lambda who: c.post("/study/raters", json={"rater_id": who}, headers=staff).json()["code"]
+    body = {"rater_id": "R1", "plan_code": "CODE1", **{k: 5 for k in ("clarity", "relevance", "practicality", "adherence", "safety")}}
+    task = lambda code, who="R1": c.get("/study/task", params={"rater": who}, headers={"X-Rater-Code": code} if code else {}).status_code
+    save = lambda code, **k: c.post("/ratings", json={**body, **k}, headers={"X-Rater-Code": code} if code else {}).status_code
+    mine, other = make("R1"), make("R2")
+    assert task(mine) == 200 and save(mine) == 200 and save(mine.lower().replace("-", " ")) == 200
+    for bad in (None, "", "AAAA-BBBB-CCCC", other): assert task(bad) == 401 and save(bad, clarity=1) == 401, bad
+    assert task(mine, "R9") == 401 and task("WRONG") == 401
+    assert task(mine) == 429                                     # ten wrong tries: guessing stops
+    security._hits.clear()
+    def clarity():
+        from app.database import get_conn
+        with get_conn() as conn, conn.cursor() as cur:
+            cur.execute("SELECT clarity FROM plan_ratings WHERE rater_id='R1'"); return [r["clarity"] for r in cur.fetchall()]
+    assert clarity() == [5]
+    new = make("R1"); assert task(mine) == 401 and task(new) == 200 and clarity() == [5]
+    listed = c.get("/study/raters", headers=staff).json()
+    assert {"rater_id": "R1", "has_code": True, "ratings": 1} in listed and "hash" not in str(listed)
+    assert c.post("/study/raters", json={"rater_id": "<b>x"}, headers=staff).status_code == 422
+    assert "x-rater-code" in c.options("/ratings", headers={"Origin": SITE, "Access-Control-Request-Method": "POST", "Access-Control-Request-Headers": "x-rater-code,content-type"}).headers["access-control-allow-headers"].lower()
