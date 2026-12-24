@@ -25,6 +25,8 @@ def init_tables():
                 id SERIAL PRIMARY KEY, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP, rater_id TEXT, plan_code TEXT,
                 clarity INTEGER, relevance INTEGER, practicality INTEGER, adherence INTEGER, safety INTEGER, comments TEXT,
                 UNIQUE (rater_id, plan_code))""")
+            cur.execute("""CREATE TABLE IF NOT EXISTS study_raters (
+                rater_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
         conn.commit()
 
 
@@ -111,6 +113,31 @@ def rated_codes(rater):
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT plan_code FROM plan_ratings WHERE rater_id=%s", (rater,)); return {r["plan_code"] for r in cur.fetchall()}
+
+
+def set_rater_code(rater, code_hash):
+    """A new code replaces the old one. Ratings already saved under this ID are kept."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO study_raters (rater_id,code_hash) VALUES (%s,%s)
+                           ON CONFLICT (rater_id) DO UPDATE SET code_hash=EXCLUDED.code_hash, created_at=CURRENT_TIMESTAMP""", (rater, code_hash))
+        conn.commit()
+
+
+def rater_code_hash(rater):
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT code_hash FROM study_raters WHERE rater_id=%s", (rater,)); r = cur.fetchone()
+            return r["code_hash"] if r else None
+
+
+def list_raters():
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("""SELECT COALESCE(s.rater_id, r.rater_id) rater_id, s.rater_id IS NOT NULL has_code, COALESCE(r.n, 0) ratings
+                           FROM study_raters s FULL JOIN (SELECT rater_id, COUNT(*) n FROM plan_ratings GROUP BY rater_id) r ON r.rater_id=s.rater_id
+                           ORDER BY 1""")
+            return [dict(r) for r in cur.fetchall()]
 
 
 def study_summary():

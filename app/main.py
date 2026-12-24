@@ -40,7 +40,7 @@ except Exception as _e:
 app = FastAPI(title='Hypertension Risk Assessment API', version='1.0', docs_url=None, redoc_url=None, openapi_url=None)
 _SITES = ['https://frontend-production-67a6.up.railway.app', os.environ.get('FRONTEND_URL', '')] + os.environ.get('ALLOWED_ORIGINS', '').split(',')
 app.add_middleware(Guard)
-app.add_middleware(CORSMiddleware, allow_origins=sorted({x.strip().rstrip('/') for x in _SITES if x.strip()}), allow_methods=['GET', 'POST'], allow_headers=['Authorization', 'Content-Type', 'X-Visit-Token'])
+app.add_middleware(CORSMiddleware, allow_origins=sorted({x.strip().rstrip('/') for x in _SITES if x.strip()}), allow_methods=['GET', 'POST'], allow_headers=['Authorization', 'Content-Type', 'X-Visit-Token', 'X-Rater-Code'])
 for _part, _err in (('plan', _PLAN_ERR), ('diet', _DIET_ERR), ('care', _CARE_ERR), ('account', _ACCOUNT_ERR), ('hub', _HUB_ERR)):
     if _err:
         print(f'{_part} module not loaded:', _err, flush=True)

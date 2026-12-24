@@ -1,7 +1,7 @@
-import os, sys, re, json, hmac, secrets, random, string, threading, time, csv, html
+import os, sys, re, json, hashlib, hmac, secrets, random, string, threading, time, csv, html
 from pathlib import Path
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query, Depends, Header
+from fastapi import APIRouter, HTTPException, Query, Depends, Header, Request
 from pydantic import Field
 RAG_DIR = Path(__file__).parent / 'rag'
 sys.path.insert(0, str(RAG_DIR))
@@ -10,7 +10,7 @@ from retriever import Retriever
 from llm import groq_llm
 import llm
 from app import database, plan_db
-from app.security import SafeModel, limited, require_staff
+from app.security import SafeModel, blocked, client_ip, limited, record, require_staff
 router = APIRouter()
 LLM_FN = groq_llm
 ADMIN_KEY = None  # evaluation.py is fingerprinted by its own freeze, so it stays unedited; main.py guards its routes with require_staff
@@ -226,8 +226,36 @@ def study_generate(_a: bool=Depends(require_staff)):
 def study_status(_a: bool=Depends(require_staff)):
     return _study
 
+def _rater_hash(code):
+    return hashlib.sha256(re.sub('[^A-Z0-9]', '', code.upper()).encode()).hexdigest()
+
+def check_rater(request, rater, code):
+    """A rater ID is easy to guess, so it only works together with the private code staff made for it."""
+    k = 'rater:' + client_ip(request)
+    if blocked(k, 10, 600):
+        raise HTTPException(429, 'Too many wrong tries. Please wait 10 minutes.')
+    saved = plan_db.rater_code_hash(rater)
+    if not (saved and code and hmac.compare_digest(saved, _rater_hash(code))):
+        record(k, 600)
+        raise HTTPException(401, 'Wrong rater ID or code. Ask your coordinator if you need a new code.')
+
+class RaterRequest(SafeModel):
+    rater_id: str = Field(min_length=1, max_length=60, pattern=r'^[A-Za-z0-9][A-Za-z0-9 ._-]*$')
+
+@router.get('/study/raters')
+def study_raters(_a: bool=Depends(require_staff)):
+    return plan_db.list_raters()
+
+@router.post('/study/raters')
+def study_rater_code(req: RaterRequest, _a: bool=Depends(require_staff)):
+    raw = ''.join(secrets.choice('ABCDEFGHJKMNPQRSTUVWXYZ23456789') for _ in range(12))
+    rater = req.rater_id.strip()
+    plan_db.set_rater_code(rater, _rater_hash(raw))
+    return {'rater_id': rater, 'code': '-'.join((raw[:4], raw[4:8], raw[8:]))}   # shown once; only its hash is stored
+
 @router.get('/study/task', dependencies=[Depends(limited('task', 60, 3600))])
-def study_task(rater: str=Query(min_length=1, max_length=60)):
+def study_task(request: Request, rater: str=Query(min_length=1, max_length=60), x_rater_code: Optional[str]=Header(default=None, max_length=40)):
+    check_rater(request, rater, x_rater_code)
     items = plan_db.list_study_items()
     done = plan_db.rated_codes(rater)
     random.Random(rater).shuffle(items)
@@ -244,7 +272,8 @@ class RatingRequest(SafeModel):
     comments: Optional[str] = Field(default='', max_length=1000)
 
 @router.post('/ratings', dependencies=[Depends(limited('ratings', 60, 3600))])
-def ratings(req: RatingRequest):
+def ratings(request: Request, req: RatingRequest, x_rater_code: Optional[str]=Header(default=None, max_length=40)):
+    check_rater(request, req.rater_id, x_rater_code)
     if req.plan_code not in {i['plan_code'] for i in plan_db.list_study_items()}:
         raise HTTPException(404, 'Unknown plan code')
     rid = plan_db.upsert_rating(req.rater_id, req.plan_code, req.clarity, req.relevance, req.practicality, req.adherence, req.safety, req.comments or '')
