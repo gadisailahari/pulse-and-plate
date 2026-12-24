@@ -21,6 +21,8 @@ button.ghost{background:#fff;color:var(--primary);border:1px solid var(--primary
 <section id="p1"><div class="muted" id="pcount"></div><div id="plist"></div></section>
 <section id="p2" hidden><div class="card"><h2>Generate study plans</h2><p class="muted">Creates plans for each test scenario with all three systems (template, LLM alone, LLM + RAG + checker). This replaces any existing study plans and takes a few minutes.</p>
 <div class="row"><button id="gen" class="danger">Generate / regenerate</button><button class="ghost" id="stat">Refresh status</button></div><pre id="sstat" class="plantext"></pre></div>
+<div class="card"><h2>Raters and private codes</h2><p class="muted">Each rater needs their own code to open the <a href="rate.html">rating page</a>. A code is shown once, so copy it and give it only to that rater. Making a new code for the same ID stops the old one; saved ratings are kept.</p>
+<form id="rform"><label for="rnew">Rater ID (for example R1)</label><input type="text" id="rnew" maxlength="60" autocomplete="off"><div class="row"><button type="submit">Make a code</button></div></form><div id="rcodeout" class="ok" role="status" style="margin-top:12px"></div><div id="rlist"></div></div>
 <div class="card"><h2>Results so far</h2><div class="row" style="margin-top:0"><button class="ghost" id="sum">Refresh results</button></div><div id="sumout"></div></div></section>
 </div></main>
 <script>
@@ -43,11 +45,16 @@ $("plist").onclick=function(e){var b=e.target.closest("button[data-a]");if(!b)re
  api("/review/"+id,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(loadPending).catch(fail)};
 function unlock(){return api("/review/pending").then(function(){$("gate").hidden=true;$("app").hidden=false;return loadPending()}).catch(function(e){if(e.message==="auth")lockOut("Please sign in.");else $("gerr").textContent=e.message})}
 $("gform").onsubmit=function(e){e.preventDefault();$("gerr").textContent="";fetch(BACKEND_URL+"/hub/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:$("gid").value,pin:$("gpin").value})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:"Could not sign in");setKey(j.token);$("gpin").value="";return unlock()})}).catch(function(x){$("gerr").textContent=x.message})};
-$("lock").onclick=function(){lockOut("")};$("t1").onclick=function(){tab(1)};$("t2").onclick=function(){tab(2);status()};
+$("lock").onclick=function(){$("rcodeout").textContent="";lockOut("")};$("t1").onclick=function(){tab(1)};$("t2").onclick=function(){tab(2);status();raters()};
 function status(){return api("/study/status").then(function(s){$("sstat").textContent=JSON.stringify(s,null,2)}).catch(fail)}
 $("stat").onclick=status;
 $("gen").onclick=function(){if(!confirm("This replaces existing study plans and any ratings tied to them will no longer match. Continue?"))return;api("/study/generate",{method:"POST"}).then(status).catch(fail)};
 function tbl(rows){if(!rows||!rows.length)return '<p class="muted">No data yet.</p>';var k=Object.keys(rows[0]);return '<div style="overflow-x:auto"><table><tr>'+k.map(function(x){return '<th>'+esc(x)+'</th>'}).join("")+'</tr>'+rows.map(function(r){return '<tr>'+k.map(function(x){return '<td>'+esc(r[x])+'</td>'}).join("")+'</tr>'}).join("")+'</table></div>'}
+function raters(){return api("/study/raters").then(function(a){known=a;$("rlist").innerHTML=tbl(a.map(function(r){return {"Rater ID":r.rater_id,"Has a code":r.has_code?"Yes":"No","Ratings saved":r.ratings}}))}).catch(fail)}
+var known=[];
+$("rform").onsubmit=function(e){e.preventDefault();var id=$("rnew").value.trim();if(!id)return;$("rcodeout").textContent="";
+ if(known.some(function(r){return r.rater_id===id&&r.has_code})&&!confirm(id+" already has a code. Make a new one? The old code will stop working."))return;
+ api("/study/raters",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({rater_id:id})}).then(function(r){$("rcodeout").textContent="Code for "+r.rater_id+": "+r.code;$("rnew").value="";return raters()}).catch(function(x){if(x.message==="Please check what you entered.")x=new Error("Use letters, numbers, spaces, dots, dashes or underscores for the rater ID.");fail(x)})};
 $("sum").onclick=function(){api("/study/summary").then(function(s){$("sumout").innerHTML='<p class="muted">Raters: '+esc(s.totals.raters)+' · ratings: '+esc(s.totals.ratings)+'</p><h3>Ratings by system (1–5)</h3>'+tbl(s.ratings_by_system)+'<h3>Objective sodium check</h3>'+tbl(s.objective_by_system)+'<h3>Live user feedback</h3>'+tbl(s.feedback)}).catch(fail)};
 if(key())unlock();
 })();

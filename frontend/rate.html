@@ -19,8 +19,8 @@ button.ghost{background:#fff;color:var(--primary);border:1px solid var(--primary
 </style></head><body>
 <header><div class="wrap"><h1>Rate eating plans</h1><p>Thank you for helping evaluate dietary guidance. Your ratings are anonymous to the plan source.</p></div></header>
 <main class="wrap">
-<section class="card" id="gate"><h2>Start</h2><p class="muted">Enter the rater ID your study coordinator gave you (for example R1). Use the same ID each time so you can resume where you stopped.</p>
-<label for="rid">Rater ID</label><input type="text" id="rid" maxlength="60" autocomplete="off"><div class="row"><button id="go">Begin</button></div><div class="err" id="gerr"></div></section>
+<section class="card" id="gate"><h2>Start</h2><p class="muted">Enter the rater ID and private code your study coordinator gave you. Use the same ones each time so you can resume where you stopped. Please do not share your code.</p>
+<label for="rid">Rater ID</label><input type="text" id="rid" maxlength="60" autocomplete="off"><label for="rcode">Private code</label><input type="text" id="rcode" maxlength="40" autocomplete="off" autocapitalize="characters" spellcheck="false"><div class="row"><button id="go">Begin</button></div><div class="err" id="gerr" role="alert"></div></section>
 <section id="intro" hidden class="card"><h2>How to rate</h2>
 <p class="muted">Each card shows a person and one eating plan written for them. You will rate 5 things from 1 (very poor) to 5 (excellent). Rate each plan on its own; the plans come from different sources and you are not told which.</p>
 <ul class="muted"><li><b>Clarity</b>: is it easy to understand?</li><li><b>Relevance</b>: does it fit this person's risk factors and preferences?</li><li><b>Practicality</b>: could this person realistically follow it?</li><li><b>Adherence</b>: does it look consistent with standard hypertension guidance (e.g., DASH, sodium limits)?</li><li><b>Safety</b>: is anything in it risky for this person? (5 = nothing risky)</li></ul>
@@ -33,12 +33,13 @@ button.ghost{background:#fff;color:var(--primary);border:1px solid var(--primary
 </main>
 <script>
 (function(){
-var BACKEND_URL="https://backend-production-b3eff.up.railway.app";
+var BACKEND_URL=((location.hostname==="localhost"||location.hostname==="127.0.0.1")&&new URLSearchParams(location.search).get("api"))||"https://backend-production-b3eff.up.railway.app";
 var CR=[["clarity","Clarity","Easy to understand?"],["relevance","Relevance","Fits this person?"],["practicality","Practicality","Realistic to follow?"],["adherence","Adherence","Consistent with hypertension guidance?"],["safety","Safety","Nothing risky for this person? (5 = safe)"]];
-var items=[],idx=0,rater="",$=function(i){return document.getElementById(i)};
+var items=[],idx=0,rater="",code="",$=function(i){return document.getElementById(i)};
 function esc(s){var d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML}
 function show(id){["gate","intro","task","done"].forEach(function(x){$(x).hidden=x!==id})}
-function load(){return fetch(BACKEND_URL+"/study/task?rater="+encodeURIComponent(rater)).then(function(r){if(!r.ok)throw new Error("Could not load plans ("+r.status+")");return r.json()})}
+function check(r,m){return r.json().catch(function(){return {}}).then(function(j){if(!r.ok)throw new Error((r.status===401||r.status===429)&&typeof j.detail==="string"?j.detail:m+" ("+r.status+")");return j})}
+function load(){return fetch(BACKEND_URL+"/study/task?rater="+encodeURIComponent(rater),{headers:{"X-Rater-Code":code}}).then(function(r){return check(r,"Could not load plans")})}
 function render(){
  var total=items.length,rated=items.filter(function(i){return i.already_rated}).length;
  var next=items.findIndex(function(i){return !i.already_rated});
@@ -50,13 +51,13 @@ function render(){
  $("crits").innerHTML=CR.map(function(c){var h='<div class="crit"><div><b>'+c[1]+'</b><small>'+c[2]+'</small></div><div class="scale" role="radiogroup" aria-label="'+c[1]+'">';
   for(var n=1;n<=5;n++)h+='<label><input type="radio" name="'+c[0]+'" value="'+n+'"><span>'+n+'</span></label>';return h+'</div></div>'}).join("");
  show("task");window.scrollTo(0,0)}
-$("go").onclick=function(){rater=$("rid").value.trim();if(!rater){$("gerr").textContent="Please enter your rater ID.";return}
+$("go").onclick=function(){rater=$("rid").value.trim();code=$("rcode").value.replace(/[^A-Za-z0-9]/g,"");if(!rater||!code){$("gerr").textContent="Please enter your rater ID and private code.";return}
  $("gerr").textContent="";load().then(function(d){items=d.items;if(d.rated>0&&d.rated<d.total)render();else if(d.total>0&&d.rated===d.total)show("done");else if(d.total===0){$("gerr").textContent="No plans are available yet. Ask your coordinator."}else show("intro")}).catch(function(e){$("gerr").textContent=e.message})};
 $("start").onclick=render;
 $("submit").onclick=function(){
  var body={rater_id:rater,plan_code:items[idx].plan_code,comments:$("cm").value};
  for(var i=0;i<CR.length;i++){var el=document.querySelector('input[name="'+CR[i][0]+'"]:checked');if(!el){$("terr").textContent="Please rate all five items.";return}body[CR[i][0]]=parseInt(el.value,10)}
  $("submit").disabled=true;
- fetch(BACKEND_URL+"/ratings",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(function(r){if(!r.ok)throw new Error("Save failed ("+r.status+"). Try again.");items[idx].already_rated=true;render()}).catch(function(e){$("terr").textContent=e.message}).then(function(){$("submit").disabled=false})};
+ fetch(BACKEND_URL+"/ratings",{method:"POST",headers:{"Content-Type":"application/json","X-Rater-Code":code},body:JSON.stringify(body)}).then(function(r){return check(r,"Save failed. Try again.")}).then(function(){items[idx].already_rated=true;render()}).catch(function(e){$("terr").textContent=e.message}).then(function(){$("submit").disabled=false})};
 })();
 </script></body></html>
