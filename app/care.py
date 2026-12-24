@@ -1,9 +1,11 @@
 import os, re, io, csv, json, math, secrets, threading, time, difflib
 from typing import Optional, List
-from fastapi import APIRouter, HTTPException, Query, Depends, Body, Header
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Query, Depends, Header
+from pydantic import Field
+from typing_extensions import Annotated
 from app import database, plan_db, plan_routes as PR, notify
 from app.database import get_conn
+from app.security import SafeModel, limited, require_staff
 from app.ml.risk_model import run_risk_prediction, run_explainability
 from app.ml.dietary_guidance import generate_core_guidance, personalize_presentation
 router = APIRouter()
@@ -54,34 +56,28 @@ def _reminder_loop():
         except Exception as e:
             print('reminder loop:', e, flush=True)
 
-def _plan_and_assessment(plan_id):
-    p = plan_db.get_plan(plan_id)
-    if not p:
-        raise HTTPException(404, 'Plan not found')
-    a = database.get_assessment(p['assessment_id']) if p['assessment_id'] else None
-    return (p, a)
+_Cond = Annotated[List[Annotated[str, Field(max_length=60)]], Field(max_length=20)]
+_EMAIL = r'^[^@\s]{1,64}@[^@\s]{1,200}\.[^@\s]{2,20}$'
 
-class Updates(BaseModel):
+class Updates(SafeModel):
     BMXBMI: Optional[float] = Field(default=None, ge=10, le=80)
     BMXWAIST: Optional[float] = Field(default=None, ge=40, le=200)
-    add_conditions: Optional[List[str]] = None
-    remove_conditions: Optional[List[str]] = None
+    add_conditions: Optional[_Cond] = None
+    remove_conditions: Optional[_Cond] = None
 
-class CheckinRequest(BaseModel):
+class CheckinRequest(SafeModel):
     plan_id: int
     followed: str = Field(pattern='^(yes|mostly|no)$')
     energy: int = Field(ge=1, le=5)
     comfort: int = Field(ge=1, le=5)
-    symptoms: List[str] = []
+    symptoms: _Cond = []
     note: Optional[str] = Field(default='', max_length=500)
     updates: Optional[Updates] = None
-    email: Optional[str] = Field(default=None, max_length=120)
+    email: Optional[str] = Field(default=None, max_length=120, pattern=_EMAIL)
 
-@router.post('/checkin')
-def checkin(req: CheckinRequest, authorization: Optional[str]=Header(default=None)):
-    p, a = _plan_and_assessment(req.plan_id)
-    if not a:
-        raise HTTPException(404, 'Assessment for this plan was not found')
+@router.post('/checkin', dependencies=[Depends(limited('checkin', 12, 3600))])
+def checkin(req: CheckinRequest, authorization: Optional[str]=Header(default=None), x_visit_token: Optional[str]=Header(default=None)):
+    p, a = PR.plan_or_404(req.plan_id, authorization, x_visit_token)
     syms = [s for s in req.symptoms if s in RED_FLAGS or s in AMBER_FLAGS]
     red = [s for s in syms if s in RED_FLAGS] + (['note'] if _RED_TEXT.search(req.note or '') else [])
     amber = [s for s in syms if s in AMBER_FLAGS]
@@ -155,17 +151,17 @@ def checkin(req: CheckinRequest, authorization: Optional[str]=Header(default=Non
         rid = _exec("INSERT INTO clinician_requests (plan_id,assessment_id,kind,question,token,patient_email)\n                       VALUES (%s,%s,'symptom_flag',%s,%s,%s) RETURNING id", (new_pid, new_aid, f"Check-in flag: {names}. Note: {req.note or ''}", token, req.email), ret=True)['id']
         _alert_staff(f'Check-in symptom flag #{rid}', f'{who} reported: {names}. Their plan was made gentler.')
         adapt.append('A clinician has been told about your symptom.')
-    return {'urgent': False, 'checkin_id': cid, 'adaptations': adapt, 'old_risk': old_risk, 'new_risk': risk['risk_probability'], 'plan_id': new_pid, 'status': res['status'], 'text': text, 'view': res.get('view'), 'sources': res.get('sources'), 'kidney_safe_mode': structured['kidney_safe_mode'], 'message': 'Thank you. Your new plan below uses your update.' + (' If symptoms continue, please see a clinician.' if amber else '')}
+    return {'urgent': False, 'visit_token': accounts.claim_token(new_aid), 'checkin_id': cid, 'adaptations': adapt, 'old_risk': old_risk, 'new_risk': risk['risk_probability'], 'plan_id': new_pid, 'status': res['status'], 'text': text, 'view': res.get('view'), 'sources': res.get('sources'), 'kidney_safe_mode': structured['kidney_safe_mode'], 'message': 'Thank you. Your new plan below uses your update.' + (' If symptoms continue, please see a clinician.' if amber else '')}
 
-class AskRequest(BaseModel):
+class AskRequest(SafeModel):
     plan_id: int
     question: str = Field(min_length=5, max_length=1000)
-    email: Optional[str] = Field(default=None, max_length=120)
-    phone: Optional[str] = Field(default=None, max_length=30)
+    email: Optional[str] = Field(default=None, max_length=120, pattern=_EMAIL)
+    phone: Optional[str] = Field(default=None, max_length=30, pattern=r'^\+?[0-9 ().-]{7,30}$')
 
-@router.post('/ask-clinician')
-def ask_clinician(req: AskRequest):
-    p, a = _plan_and_assessment(req.plan_id)
+@router.post('/ask-clinician', dependencies=[Depends(limited('ask', 10, 3600))])
+def ask_clinician(req: AskRequest, authorization: Optional[str]=Header(default=None), x_visit_token: Optional[str]=Header(default=None)):
+    p, a = PR.plan_or_404(req.plan_id, authorization, x_visit_token)
     urgent = bool(_RED_TEXT.search(req.question))
     token = secrets.token_urlsafe(16)
     rid = _exec("INSERT INTO clinician_requests (plan_id,assessment_id,kind,question,token,patient_email,patient_phone,urgent)\n                   VALUES (%s,%s,'question',%s,%s,%s,%s,%s) RETURNING id", (req.plan_id, p['assessment_id'], req.question, token, req.email, req.phone, urgent), ret=True)['id']
@@ -176,10 +172,10 @@ def ask_clinician(req: AskRequest):
         msg = 'Your message mentions a possible emergency. ' + EMERGENCY + ' ' + msg
     return {'request_id': rid, 'token': token, 'urgent': urgent, 'message': msg, 'emergency_note': EMERGENCY}
 
-@router.get('/ask-clinician/{rid}')
-def ask_status(rid: int, token: str=Query(min_length=8)):
+@router.get('/ask-clinician/{rid}', dependencies=[Depends(limited('askget', 120, 3600))])
+def ask_status(rid: int, token: str=Query(min_length=8, max_length=64)):
     r = _rows('SELECT * FROM clinician_requests WHERE id=%s', (rid,))
-    if not r or not secrets.compare_digest(r[0]['token'] or '', token):
+    if not r or not r[0]['token'] or not secrets.compare_digest(r[0]['token'].encode(), token.encode()):
         raise HTTPException(404, 'Request not found')
     r = r[0]
     out = {'request_id': rid, 'status': r['status'], 'question': r['question'], 'created_at': r['created_at']}
@@ -187,19 +183,19 @@ def ask_status(rid: int, token: str=Query(min_length=8)):
         out.update(answer=r['answer'], answered_by=r['answered_by'], answered_at=r['answered_at'], plan_changed=r['plan_changed'], plan_id=r['plan_id'])
     return out
 
-class AnswerRequest(BaseModel):
+class AnswerRequest(SafeModel):
     answer: str = Field(min_length=2, max_length=3000)
     answered_by: str = Field(min_length=1, max_length=80)
     revised_plan_text: Optional[str] = Field(default=None, max_length=8000)
 
 @router.get('/clinician/requests')
-def list_requests(status: str='open', _a: bool=Depends(PR.require_admin_key)):
+def list_requests(status: str=Query(default='open', max_length=20), _a: bool=Depends(require_staff)):
     where = '' if status == 'all' else 'WHERE r.status=%s'
     rows = _rows(f'SELECT r.id,r.created_at,r.plan_id,r.assessment_id,r.kind,r.question,r.urgent,r.status,r.answer,r.answered_by,r.answered_at,r.reminders,\n                    a.name, a.risk_probability FROM clinician_requests r LEFT JOIN assessments a ON a.id=r.assessment_id {where}\n                    ORDER BY r.urgent DESC, r.id DESC LIMIT 200', () if status == 'all' else (status,))
     return rows
 
 @router.post('/clinician/requests/{rid}/answer')
-def answer_request(rid: int, req: AnswerRequest, _a: bool=Depends(PR.require_admin_key)):
+def answer_request(rid: int, req: AnswerRequest, _a: bool=Depends(require_staff)):
     r = _rows('SELECT * FROM clinician_requests WHERE id=%s', (rid,))
     if not r:
         raise HTTPException(404, 'Request not found')
@@ -231,7 +227,7 @@ def _groups():
     return root
 
 @router.get('/clinician/patients')
-def patients(limit: int=200, _a: bool=Depends(PR.require_admin_key)):
+def patients(limit: int=Query(default=200, ge=1, le=1000), _a: bool=Depends(require_staff)):
     root = _groups()
     ass = _rows('SELECT id,created_at,name,risk_probability,risk_label FROM assessments ORDER BY id DESC LIMIT %s', (limit,))
     plans = _rows('SELECT id,assessment_id,status,review_status,created_at FROM plans ORDER BY id')
@@ -265,7 +261,7 @@ def patients(limit: int=200, _a: bool=Depends(PR.require_admin_key)):
     return sorted(g.values(), key=lambda e: (e['open_questions'] > 0, str(e['last_activity'])), reverse=True)
 
 @router.get('/clinician/patient/{patient_id}')
-def patient_detail(patient_id: int, _a: bool=Depends(PR.require_admin_key)):
+def patient_detail(patient_id: int, _a: bool=Depends(require_staff)):
     root = _groups()
     ids = [x['id'] for x in _rows('SELECT id FROM assessments') if root(x['id']) == patient_id]
     if not ids:
@@ -324,12 +320,12 @@ def _auc(y, s):
     rp = sum((ranks[k] for k, (_, lab) in enumerate(allv) if lab == 1))
     return (rp - len(pos) * (len(pos) + 1) / 2) / (len(pos) * len(neg))
 
-class BenchRequest(BaseModel):
+class BenchRequest(SafeModel):
     csv_text: str = Field(max_length=6000000)
-    threshold: float = 0.5
+    threshold: float = Field(default=0.5, ge=0, le=1)
 
 @router.post('/benchmark')
-def benchmark(req: BenchRequest, _a: bool=Depends(PR.require_admin_key)):
+def benchmark(req: BenchRequest, _a: bool=Depends(require_staff)):
     rd = csv.DictReader(io.StringIO(req.csv_text))
     cols = rd.fieldnames or []
     mapping, how = map_columns(cols)

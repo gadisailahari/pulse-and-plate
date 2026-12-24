@@ -4,31 +4,30 @@ Design rules
 - Login is checked on the server. Set HUB_ID and HUB_PIN in Railway's Variables. If either is missing, login is switched off
   (503), so a forgotten setting never leaves the hub open.
 - A successful login returns a signed token that expires (HUB_TOKEN_HOURS, default 8). The page keeps it in sessionStorage only.
-- Wrong IDs/PINs are rate limited per IP address (5 misses in 10 minutes, then 429).
+- Wrong IDs/PINs are rate limited per IP address (5 misses in 10 minutes, then 429). Everyone who is not signed in gets a plain 404 from the other routes.
 - The Database section is read-only and limited to a fixed list of table names (no free SQL).
 - Tasks are worked out from the live data (open questions, plans waiting for review, red-flag check-ins). Only "done" marks are stored.
-- The older pages (clinician.html, review.html, dashboard.html) and their ADMIN_KEY keep working.
+- The older staff pages (clinician.html, review.html, dashboard.html) use this same sign-in.
 """
-import os, io, csv, json, hmac, time, hashlib, base64, threading
+import os, io, csv, json, hmac, time, hashlib, base64
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Request, Depends, Header, Query
 from fastapi.responses import Response
-from pydantic import BaseModel, Field
+from pydantic import Field
 
 from app import care, plan_db, plan_routes as PR, notify
 from app.database import get_conn
+from app.security import SafeModel, blocked, client_ip, csv_safe, forget, not_found, record
 
 router = APIRouter(prefix="/hub")
 
 HUB_ID = os.environ.get("HUB_ID", "")
 HUB_PIN = os.environ.get("HUB_PIN", "")
 TOKEN_HOURS = float(os.environ.get("HUB_TOKEN_HOURS", "8"))
-_SECRET = (os.environ.get("HUB_SECRET") or hashlib.sha256(f"{HUB_ID}|{HUB_PIN}|{os.environ.get('ADMIN_KEY','')}".encode()).hexdigest()).encode()
+_SECRET = (os.environ.get("HUB_SECRET") or hashlib.sha256("|".join(["pp-hub", HUB_ID, HUB_PIN] + [os.environ.get(k, "") for k in ("ADMIN_KEY", "DATABASE_URL", "PATIENT_SECRET")]).encode()).hexdigest()).encode()
 
 TABLES = ["assessments", "plans", "checkins", "clinician_requests", "plan_feedback", "usability_reviews",
           "study_items", "plan_ratings", "notifications", "hub_activity", "hub_task_state", "patients"]
-
-_fails, _fails_lock = {}, threading.Lock()
 
 
 def init_hub_tables():
@@ -65,39 +64,26 @@ def check_token(tok: str, now: Optional[float] = None) -> Optional[str]:
 def require_hub(authorization: Optional[str] = Header(default=None)):
     tok = (authorization or "").removeprefix("Bearer ").strip()
     user = check_token(tok) if tok else None
-    if not user: raise HTTPException(401, "Please sign in again")
+    if not user: raise not_found()          # looks the same as a page that does not exist
     return user
 
 
-class LoginRequest(BaseModel):
+class LoginRequest(SafeModel):
     id: str = Field(max_length=80)
     pin: str = Field(max_length=80)
-
-
-def _client(req: Request) -> str:
-    fwd = req.headers.get("x-forwarded-for", "")
-    return (fwd.split(",")[0].strip() if fwd else (req.client.host if req.client else "?"))
-
-
-@router.get("/status")
-def status():
-    return {"hub": "on" if (HUB_ID and HUB_PIN) else "login_not_configured"}
 
 
 @router.post("/login")
 def login(body: LoginRequest, req: Request):
     if not (HUB_ID and HUB_PIN): raise HTTPException(503, "Hub login is not set up yet. Set HUB_ID and HUB_PIN on the server.")
-    ip, now = _client(req), time.time()
-    with _fails_lock:
-        recent = [t for t in _fails.get(ip, []) if now - t < 600]
-        _fails[ip] = recent
-        if len(recent) >= 5: raise HTTPException(429, "Too many wrong tries. Wait 10 minutes and try again.")
+    key = "hublogin:" + client_ip(req)
+    if blocked(key, 5, 600): raise HTTPException(429, "Too many wrong tries. Wait 10 minutes and try again.")
     ok_id = hmac.compare_digest(body.id.strip().encode(), HUB_ID.encode())
     ok_pin = hmac.compare_digest(body.pin.strip().encode(), HUB_PIN.encode())
     if not (ok_id and ok_pin):
-        with _fails_lock: _fails[ip].append(now)
+        record(key, 600)
         raise HTTPException(401, "Wrong ID or PIN")
-    with _fails_lock: _fails.pop(ip, None)
+    forget(key)
     return {"token": make_token(HUB_ID), "expires_in_hours": TOKEN_HOURS}
 
 
@@ -129,7 +115,7 @@ def build_tasks():
     return sorted(out, key=lambda t: (t["state"] == "done", order[t["priority"]], str(t["created_at"])), reverse=False)
 
 
-class TaskMark(BaseModel):
+class TaskMark(SafeModel):
     by: str = Field(default="", max_length=80)
     note: Optional[str] = Field(default="", max_length=500)
 
@@ -179,19 +165,19 @@ def patient(patient_id: int, _u: str = Depends(require_hub)):
 
 
 # ---------------- doctors ----------------
-class HubAnswer(BaseModel):
+class HubAnswer(SafeModel):
     answer: str = Field(min_length=2, max_length=3000)
     doctor: str = Field(min_length=1, max_length=80)
     role: str = Field(default="", max_length=60)
     revised_plan_text: Optional[str] = Field(default=None, max_length=8000)
 
 
-class HubReview(BaseModel):
+class HubReview(SafeModel):
     action: str = Field(pattern="^(approved|edited|rejected)$")
     doctor: str = Field(min_length=1, max_length=80)
     role: str = Field(default="", max_length=60)
-    text: Optional[str] = None
-    note: Optional[str] = ""
+    text: Optional[str] = Field(default=None, max_length=8000)
+    note: Optional[str] = Field(default="", max_length=1000)
 
 
 def _log_activity(doctor, role, action, kind, target):
@@ -246,7 +232,7 @@ def _existing_tables():
     return [t for t in TABLES if t in have]
 
 
-SECRET_COLUMNS = {"token", "pin_hash", "pin_salt", "recovery_hash", "recovery_salt", "reset_hash", "email"}      # patients' private reply tokens are never shown, even to staff
+SECRET_COLUMNS = {"token", "patient_email", "patient_phone", "to_addr", "body", "pin_hash", "pin_salt", "recovery_hash", "recovery_salt", "reset_hash", "email"}      # patients' private reply tokens are never shown, even to staff
 
 
 def _clean(v):
@@ -281,5 +267,5 @@ def db_csv(table: str, _u: str = Depends(require_hub)):
     buf = io.StringIO(); w = csv.writer(buf)
     if rows:
         w.writerow(rows[0].keys())
-        for r in rows: w.writerow([("(hidden)" if k in SECRET_COLUMNS else _clean(v)) for k, v in r.items()])
+        for r in rows: w.writerow([("(hidden)" if k in SECRET_COLUMNS else csv_safe(_clean(v))) for k, v in r.items()])
     return Response(buf.getvalue(), media_type="text/csv", headers={"Content-Disposition": f'attachment; filename="{table}.csv"'})

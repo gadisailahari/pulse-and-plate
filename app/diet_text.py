@@ -12,8 +12,10 @@ from collections import defaultdict, deque
 from pathlib import Path
 from typing import List, Optional
 
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import Field
+
+from app.security import SafeModel, client_ip, limited, throttle
 
 router = APIRouter(prefix="/diet", tags=["diet"])
 
@@ -54,7 +56,6 @@ UNIT_PATTERNS = {  # unit word -> regex that matches the serving labels in the f
 MASS = {"g": 1.0, "gram": 1.0, "grams": 1.0, "gm": 1.0, "oz": 28.35, "ounce": 28.35, "ounces": 28.35, "ml": 1.0, "lb": 453.6, "kg": 1000.0}
 
 _DB = None
-_RATE = defaultdict(deque)
 
 
 def _tok(s: str):
@@ -387,16 +388,12 @@ def _llm_items(text: str, llm):
 
 # ---------------------------------------------------------------- API
 
-class ParseRequest(BaseModel):
-    text: str
+class ParseRequest(SafeModel):
+    text: str = Field(max_length=5000)
 
 
 def _check_rate(request: Request):
-    ip = request.client.host if request.client else "unknown"
-    now = time.time(); q = _RATE[ip]
-    while q and now - q[0] > 600: q.popleft()
-    if len(q) >= 20: raise HTTPException(status_code=429, detail="Too many requests. Please wait a few minutes and try again.")
-    q.append(now)
+    throttle("diet:" + client_ip(request), 20, 600, "Too many requests. Please wait a few minutes and try again.")
 
 
 @router.post("/parse")
@@ -419,7 +416,7 @@ def parse(req: ParseRequest, request: Request):
             "missing": [i["said"] for i in items if i.get("not_found")]}
 
 
-@router.get("/search")
+@router.get("/search", dependencies=[Depends(limited("dietsearch", 300, 600))])
 def search(q: str):
     if not q or len(q) > 80: raise HTTPException(status_code=400, detail="Type a food name.")
     out = []

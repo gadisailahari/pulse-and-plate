@@ -1,14 +1,14 @@
-import os, json, hmac, time, hashlib, base64, secrets, threading
+import os, json, hmac, time, hashlib, base64, secrets
 from typing import Optional
 from fastapi import APIRouter, HTTPException, Request, Header
-from pydantic import BaseModel, Field
+from pydantic import Field
 from app.database import get_conn
+from app.security import SafeModel, blocked, client_ip, forget, record, throttle
 router = APIRouter(prefix='/account')
-TOKEN_DAYS = float(os.environ.get('PATIENT_TOKEN_DAYS', '30'))
+TOKEN_DAYS = float(os.environ.get('PATIENT_TOKEN_DAYS', '7'))
 _SECRET = (os.environ.get('PATIENT_SECRET') or hashlib.sha256(('pp-patient|' + os.environ.get('DATABASE_URL', '') + '|' + os.environ.get('HUB_SECRET', '')).encode()).hexdigest()).encode()
 ALPHABET = '23456789ABCDEFGHJKMNPQRSTUVWXYZ'
 MAX_FAILS, LOCK_SECONDS = (5, 600)
-_ip_fails, _lock = ({}, threading.Lock())
 
 def init_account_tables():
     with get_conn() as conn:
@@ -26,20 +26,29 @@ def _hash(pin: str, salt: str) -> str:
 def _sign(payload: str) -> str:
     return hmac.new(_SECRET, payload.encode(), hashlib.sha256).hexdigest()
 
+def _pin_mark(pin_hash: str) -> str:
+    """Part of every token. It changes with the PIN, so a new PIN signs out all other devices."""
+    return hashlib.sha256(pin_hash.encode()).hexdigest()[:16]
+
 def make_token(patient_id: int, now: Optional[float]=None) -> str:
+    p = _q('SELECT pin_hash FROM patients WHERE id=%s', (patient_id,), one=True)
     exp = int((now or time.time()) + TOKEN_DAYS * 86400)
-    body = base64.urlsafe_b64encode(f'{patient_id}|{exp}'.encode()).decode().rstrip('=')
+    body = base64.urlsafe_b64encode(f"{patient_id}|{exp}|{_pin_mark(p['pin_hash'])}".encode()).decode().rstrip('=')
     return f'{body}.{_sign(body)}'
 
 def check_token(tok: str, now: Optional[float]=None) -> Optional[int]:
     try:
         body, sig = tok.split('.', 1)
-        if not hmac.compare_digest(sig, _sign(body)):
+        if not hmac.compare_digest(sig.encode(), _sign(body).encode()):
             return None
-        pid, exp = base64.urlsafe_b64decode(body + '=' * (-len(body) % 4)).decode().rsplit('|', 1)
-        return int(pid) if int(exp) >= (now or time.time()) else None
+        pid, exp, mark = base64.urlsafe_b64decode(body + '=' * (-len(body) % 4)).decode().split('|')
+        if int(exp) < (now or time.time()):
+            return None
+        pid = int(pid)
     except Exception:
         return None
+    p = _q('SELECT pin_hash FROM patients WHERE id=%s', (pid,), one=True)
+    return pid if p and hmac.compare_digest(mark.encode(), _pin_mark(p['pin_hash']).encode()) else None
 
 def patient_from_header(authorization: Optional[str]) -> Optional[int]:
     tok = (authorization or '').removeprefix('Bearer ').strip()
@@ -66,10 +75,6 @@ def _norm_code(c: str) -> str:
     m = re.fullmatch('([A-Z]{2,12})-?(\\d{3,4})', c)
     return f'{m.group(1)}-{m.group(2)}' if m else c
 
-def _client(req: Request) -> str:
-    fwd = req.headers.get('x-forwarded-for', '')
-    return fwd.split(',')[0].strip() if fwd else req.client.host if req.client else '?'
-
 def _q(sql, args=(), one=False, commit=False):
     with get_conn() as conn:
         with conn.cursor() as cur:
@@ -83,12 +88,12 @@ def _q(sql, args=(), one=False, commit=False):
         return out
 EMAIL_RE = '^[^@\\s]{1,64}@[^@\\s]{1,200}\\.[^@\\s]{2,20}$'
 
-class RegisterRequest(BaseModel):
-    pin: str = Field(min_length=4, max_length=8, pattern='^[0-9]{4,8}$')
+class RegisterRequest(SafeModel):
+    pin: str = Field(max_length=8)
     display_name: Optional[str] = Field(default=None, max_length=60)
     email: Optional[str] = Field(default=None, max_length=254, pattern=EMAIL_RE)
 
-class LoginRequest(BaseModel):
+class LoginRequest(SafeModel):
     patient_code: str = Field(max_length=20)
     pin: str = Field(max_length=8)
 
@@ -116,13 +121,8 @@ def _issue_recovery_key(pid: int) -> str:
 
 @router.post('/register')
 def register(body: RegisterRequest, req: Request):
-    ip, now = (_client(req), time.time())
-    with _lock:
-        recent = [t for t in _ip_fails.get('reg:' + ip, []) if now - t < 3600]
-        if len(recent) >= 10:
-            raise HTTPException(429, 'Too many new accounts from this connection. Try again later.')
-        recent.append(now)
-        _ip_fails['reg:' + ip] = recent
+    _throttle(req, 'reg:', 10, 3600)
+    pin = _check_new_pin(body.pin)
     salt = secrets.token_hex(16)
     stem = _name_stem(body.display_name)
     for i in range(40):
@@ -132,7 +132,7 @@ def register(body: RegisterRequest, req: Request):
             n = 100000 + secrets.randbelow(900000)
             code = f'{n // 1000}-{n % 1000:03d}'
         try:
-            row = _q('INSERT INTO patients (patient_code,pin_salt,pin_hash,display_name,email,last_login) VALUES (%s,%s,%s,%s,%s,CURRENT_TIMESTAMP) RETURNING id', (code, salt, _hash(body.pin, salt), (body.display_name or '').strip() or None, (body.email or '').strip().lower() or None), one=True, commit=True)
+            row = _q('INSERT INTO patients (patient_code,pin_salt,pin_hash,display_name,email,last_login) VALUES (%s,%s,%s,%s,%s,CURRENT_TIMESTAMP) RETURNING id', (code, salt, _hash(pin, salt), (body.display_name or '').strip() or None, (body.email or '').strip().lower() or None), one=True, commit=True)
             return {'patient_code': code, 'token': make_token(row['id']), 'display_name': (body.display_name or '').strip() or None, 'recovery_key': _issue_recovery_key(row['id'])}
         except Exception:
             continue
@@ -140,20 +140,16 @@ def register(body: RegisterRequest, req: Request):
 
 @router.post('/login')
 def login(body: LoginRequest, req: Request):
-    ip, now = (_client(req), time.time())
-    with _lock:
-        recent = [t for t in _ip_fails.get(ip, []) if now - t < LOCK_SECONDS]
-        _ip_fails[ip] = recent
-        if len(recent) >= MAX_FAILS * 2:
-            raise HTTPException(429, 'Too many wrong tries. Wait 10 minutes and try again.')
+    key, now = ('login:' + client_ip(req), time.time())
+    if blocked(key, MAX_FAILS * 2, LOCK_SECONDS):
+        raise HTTPException(429, 'Too many wrong tries. Wait 10 minutes and try again.')
     code = _norm_code(body.patient_code)
     p = _q('SELECT * FROM patients WHERE patient_code=%s', (code,), one=True)
     if p and (p['locked_until'] or 0) > now:
         raise HTTPException(429, 'This account is locked for a few minutes after too many wrong PINs.')
     ok = bool(p) and hmac.compare_digest(_hash(body.pin.strip(), p['pin_salt']), p['pin_hash'])
     if not ok:
-        with _lock:
-            _ip_fails.setdefault(ip, []).append(now)
+        record(key, LOCK_SECONDS)
         if p:
             fails = (p['failed_attempts'] or 0) + 1
             _q('UPDATE patients SET failed_attempts=%s, locked_until=%s WHERE id=%s', (0 if fails >= MAX_FAILS else fails, now + LOCK_SECONDS if fails >= MAX_FAILS else 0, p['id']), commit=True)
@@ -196,7 +192,7 @@ def get_profile(authorization: Optional[str]=Header(default=None)):
     r = _q('SELECT profile_json FROM patients WHERE id=%s', (pid,), one=True)
     return {'profile': json.loads(r['profile_json']) if r and r['profile_json'] else None}
 
-class ProfileBody(BaseModel):
+class ProfileBody(SafeModel):
     profile: dict
 
 @router.post('/profile')
@@ -230,18 +226,17 @@ def my_plans(authorization: Optional[str]=Header(default=None)):
     rows = _q('SELECT p.id, p.created_at, p.status, p.review_status FROM plans p\n                 JOIN assessments a ON a.id = p.assessment_id WHERE a.patient_id=%s ORDER BY p.id DESC LIMIT 30', (pid,))
     return {'plans': [{'plan_id': r['id'], 'date': str(r['created_at'])[:16], 'status': r['status'], 'personal': r['status'] == 'approved_by_checker', 'review_status': r['review_status']} for r in rows]}
 
+class ChangePin(SafeModel):
+    old_pin: str = Field(max_length=8)
+    new_pin: str = Field(max_length=8)
+
 @router.post('/change-pin')
-def change_pin(body: dict, authorization: Optional[str]=Header(default=None)):
+def change_pin(body: ChangePin, authorization: Optional[str]=Header(default=None)):
     pid = require_patient(authorization)
-    old, new = (str(body.get('old_pin', '')), str(body.get('new_pin', '')))
-    if not (new.isdigit() and 4 <= len(new) <= 8):
-        raise HTTPException(422, 'The new PIN must be 4 to 8 digits')
-    p = _q('SELECT pin_salt, pin_hash FROM patients WHERE id=%s', (pid,), one=True)
-    if not p or not hmac.compare_digest(_hash(old, p['pin_salt']), p['pin_hash']):
-        raise HTTPException(401, 'Old PIN is wrong')
-    salt = secrets.token_hex(16)
-    _q('UPDATE patients SET pin_salt=%s, pin_hash=%s WHERE id=%s', (salt, _hash(new, salt), pid), commit=True)
-    return {'status': 'changed'}
+    new = _check_new_pin(body.new_pin)
+    _check_pin(pid, body.old_pin.strip(), 'Old PIN is wrong')
+    _set_pin(pid, new)
+    return {'status': 'changed', 'token': make_token(pid)}
 
 def _snapshot(form) -> Optional[str]:
     if not isinstance(form, dict):
@@ -268,7 +263,7 @@ def link_assessment(assessment_id: int, authorization: Optional[str], form_snaps
         _q('UPDATE assessments SET patient_id=%s, form_json=%s WHERE id=%s', (pid, _snapshot(form_snapshot), assessment_id), commit=True)
     return pid
 
-class ClaimRequest(BaseModel):
+class ClaimRequest(SafeModel):
     assessment_id: int
     claim_token: str = Field(max_length=64)
     form_snapshot: Optional[dict] = None
@@ -276,7 +271,7 @@ class ClaimRequest(BaseModel):
 @router.post('/claim')
 def claim(body: ClaimRequest, authorization: Optional[str]=Header(default=None)):
     pid = require_patient(authorization)
-    if not hmac.compare_digest(body.claim_token, claim_token(body.assessment_id)):
+    if not hmac.compare_digest(body.claim_token.encode(), claim_token(body.assessment_id).encode()):
         raise HTTPException(403, 'This visit cannot be claimed')
     a = _q('SELECT id, patient_id FROM assessments WHERE id=%s', (body.assessment_id,), one=True)
     if not a:
@@ -287,21 +282,34 @@ def claim(body: ClaimRequest, authorization: Optional[str]=Header(default=None))
     return {'status': 'saved'}
 
 def _throttle(req: Request, bucket: str, limit: int, window: int):
-    ip, now = (_client(req), time.time())
-    with _lock:
-        recent = [t for t in _ip_fails.get(bucket + ip, []) if now - t < window]
-        if len(recent) >= limit:
-            raise HTTPException(429, 'Too many tries. Please wait a while and try again.')
-        recent.append(now)
-        _ip_fails[bucket + ip] = recent
+    throttle(bucket + client_ip(req), limit, window, 'Too many tries. Please wait a while and try again.')
+
+def _check_new_pin(pin: str) -> str:
+    pin = (pin or '').strip()
+    if not (pin.isascii() and pin.isdigit() and 6 <= len(pin) <= 8):
+        raise HTTPException(422, 'The new PIN must be 6 to 8 digits')
+    steps = {(int(b) - int(a)) % 10 for a, b in zip(pin, pin[1:])}
+    if len(steps) == 1 and steps <= {0, 1, 9}:
+        raise HTTPException(422, 'That PIN is too easy to guess. Avoid repeats like 111111 and runs like 123456.')
+    return pin
+
+def _check_pin(pid: int, pin: str, message: str):
+    """Ask for the current PIN before a sensitive change, with a limit on wrong tries."""
+    key = f'pin:{pid}'
+    if blocked(key, MAX_FAILS, LOCK_SECONDS):
+        raise HTTPException(429, 'Too many wrong tries. Wait 10 minutes and try again.')
+    p = _q('SELECT pin_salt, pin_hash FROM patients WHERE id=%s', (pid,), one=True)
+    if not p or not hmac.compare_digest(_hash(pin, p['pin_salt']), p['pin_hash']):
+        record(key, LOCK_SECONDS)
+        raise HTTPException(401, message)
+    forget(key)
 
 def _set_pin(pid: int, new_pin: str):
-    if not (new_pin.isdigit() and 4 <= len(new_pin) <= 8):
-        raise HTTPException(422, 'The new PIN must be 4 to 8 digits')
+    new_pin = _check_new_pin(new_pin)
     salt = secrets.token_hex(16)
     _q('UPDATE patients SET pin_salt=%s, pin_hash=%s, failed_attempts=0, locked_until=0, reset_hash=NULL, reset_exp=0, reset_tries=0 WHERE id=%s', (salt, _hash(new_pin, salt), pid), commit=True)
 
-class KeyReset(BaseModel):
+class KeyReset(SafeModel):
     patient_code: str = Field(max_length=20)
     recovery_key: str = Field(max_length=40)
     new_pin: str = Field(max_length=8)
@@ -315,10 +323,10 @@ def reset_with_key(body: KeyReset, req: Request):
     _set_pin(p['id'], body.new_pin.strip())
     return {'status': 'pin_changed', 'new_recovery_key': _issue_recovery_key(p['id']), 'token': make_token(p['id'])}
 
-class EmailOnly(BaseModel):
+class EmailOnly(SafeModel):
     email: str = Field(max_length=254, pattern=EMAIL_RE)
 
-class ForgotPin(BaseModel):
+class ForgotPin(SafeModel):
     patient_code: str = Field(max_length=20)
 GENERIC = 'If that matches an account with an email address on file, a message is on its way. It may take a minute.'
 
@@ -349,7 +357,7 @@ def forgot_pin(body: ForgotPin, req: Request):
         _send(p['email'], 'Your Pulse & Plate PIN reset code', f'Your one-time code is {code}. It works for 15 minutes.\nIf you did not ask for this, ignore this message; your PIN has not changed.')
     return {'message': GENERIC}
 
-class CodeReset(BaseModel):
+class CodeReset(SafeModel):
     patient_code: str = Field(max_length=20)
     code: str = Field(max_length=10)
     new_pin: str = Field(max_length=8)
@@ -368,7 +376,7 @@ def reset_with_code(body: CodeReset, req: Request):
     _set_pin(p['id'], body.new_pin.strip())
     return {'status': 'pin_changed', 'token': make_token(p['id'])}
 
-class SetEmail(BaseModel):
+class SetEmail(SafeModel):
     email: str = Field(max_length=254, pattern=EMAIL_RE)
 
 @router.post('/set-email')
@@ -377,10 +385,11 @@ def set_email(body: SetEmail, authorization: Optional[str]=Header(default=None))
     _q('UPDATE patients SET email=%s WHERE id=%s', (body.email.strip().lower(), pid), commit=True)
     return {'status': 'saved'}
 
+class PinOnly(SafeModel):
+    pin: str = Field(max_length=8)
+
 @router.post('/new-recovery-key')
-def new_recovery_key(body: dict, authorization: Optional[str]=Header(default=None)):
+def new_recovery_key(body: PinOnly, authorization: Optional[str]=Header(default=None)):
     pid = require_patient(authorization)
-    p = _q('SELECT pin_salt, pin_hash FROM patients WHERE id=%s', (pid,), one=True)
-    if not p or not hmac.compare_digest(_hash(str(body.get('pin', '')), p['pin_salt']), p['pin_hash']):
-        raise HTTPException(401, 'PIN is wrong')
+    _check_pin(pid, body.pin.strip(), 'PIN is wrong')
     return {'recovery_key': _issue_recovery_key(pid)}

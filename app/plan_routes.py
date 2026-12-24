@@ -1,8 +1,8 @@
-import os, sys, re, json, random, string, threading, time, csv, html
+import os, sys, re, json, hmac, secrets, random, string, threading, time, csv, html
 from pathlib import Path
 from typing import Optional
-from fastapi import APIRouter, HTTPException, Query, Depends
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, HTTPException, Query, Depends, Header
+from pydantic import Field
 RAG_DIR = Path(__file__).parent / 'rag'
 sys.path.insert(0, str(RAG_DIR))
 import safety, checker, pipeline
@@ -10,17 +10,31 @@ from retriever import Retriever
 from llm import groq_llm
 import llm
 from app import database, plan_db
+from app.security import SafeModel, limited, require_staff
 router = APIRouter()
 LLM_FN = groq_llm
-ADMIN_KEY = os.environ.get('ADMIN_KEY')
+ADMIN_KEY = None  # evaluation.py is fingerprinted by its own freeze, so it stays unedited; main.py guards its routes with require_staff
 STUDY_DELAY_S = float(os.environ.get('STUDY_DELAY_S', '6'))
 _ret, _ret_lock = (None, threading.Lock())
 _study = {'state': 'idle', 'done': 0, 'total': 0, 'error': None}
 
-def require_admin_key(key: Optional[str]=Query(default=None)):
-    if ADMIN_KEY and key != ADMIN_KEY:
-        raise HTTPException(status_code=401, detail='Missing or invalid admin key')
-    return True
+def visit_or_404(assessment_id, authorization, visit_token):
+    """A visit belongs to the patient who is signed in, or to the browser that made it (it holds the visit token)."""
+    from app import accounts
+    a = database.get_assessment(assessment_id) if assessment_id else None
+    if a:
+        if visit_token and hmac.compare_digest(visit_token.encode(), accounts.claim_token(a['id']).encode()):
+            return a
+        pid = accounts.patient_from_header(authorization)
+        if pid and a.get('patient_id') == pid:
+            return a
+    raise HTTPException(404, 'Plan not found')
+
+def plan_or_404(plan_id, authorization, visit_token):
+    p = plan_db.get_plan(plan_id)
+    if not p:
+        raise HTTPException(404, 'Plan not found')
+    return p, visit_or_404(p['assessment_id'], authorization, visit_token)
 
 def init_plan_tables():
     plan_db.init_tables()
@@ -38,7 +52,8 @@ def _llm(messages, **kw):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=503, detail=str(e) if isinstance(e, RuntimeError) else f'{type(e).__name__}: {e}')
+        print('LLM error:', type(e).__name__, str(e)[:300], flush=True)
+        raise HTTPException(status_code=503, detail='The plan writer is busy right now. Please try again in a minute.')
 
 def fallback_text(structured):
     t = structured['TARGETS']
@@ -64,11 +79,11 @@ def _store(structured, res, assessment_id, parent=None):
     text = fallback_text(structured)
     return (plan_db.save_plan(assessment_id, parent, 'rag_checker', 'rejected_fallback', structured, None, text, None, None, res['attempts'], res.get('trace')), text)
 
-class PlanRequest(BaseModel):
+class PlanRequest(SafeModel):
     assessment_id: int
 
 @router.get('/plan/status')
-def plan_status():
+def plan_status(_a: bool=Depends(require_staff)):
     r = None
     try:
         r = get_retriever()
@@ -76,11 +91,9 @@ def plan_status():
         return {'retriever': f'error: {type(e).__name__}', 'llm_key_present': bool(os.environ.get('GROQ_API_KEY') or os.environ.get('ANTHROPIC_API_KEY'))}
     return {'retriever': r.mode, 'passages': len(r.docs), 'llm_key_present': bool(os.environ.get('ANTHROPIC_API_KEY') if llm.PROVIDER == 'anthropic' else os.environ.get('GROQ_API_KEY')), 'model': os.environ.get('LLM_MODEL', 'openai/gpt-oss-120b'), 'prompt_version': pipeline.PROMPT_VERSION, 'provider': 'Anthropic Messages API' if llm.PROVIDER == 'anthropic' else 'Groq chat-completions API'}
 
-@router.post('/plan')
-def make_plan(req: PlanRequest):
-    a = database.get_assessment(req.assessment_id)
-    if not a:
-        raise HTTPException(404, 'Assessment not found')
+@router.post('/plan', dependencies=[Depends(limited('plan', 12, 3600))])
+def make_plan(req: PlanRequest, authorization: Optional[str]=Header(default=None), x_visit_token: Optional[str]=Header(default=None)):
+    a = visit_or_404(req.assessment_id, authorization, x_visit_token)
     try:
         _, _, structured = _inputs(a)
         res = pipeline.generate_plan(structured, get_retriever(), _llm, allow_rules=True)
@@ -90,20 +103,18 @@ def make_plan(req: PlanRequest):
     except Exception as e:
         import traceback
         traceback.print_exc()
-        raise HTTPException(500, f'Plan error: {type(e).__name__}: {str(e)[:200]}')
+        raise HTTPException(500, 'The plan could not be made. Please try again in a minute.')
     print('PLAN', res['status'], 'attempts', res['attempts'], 'history', json.dumps(res.get('history'))[:1500], flush=True)
     return {'plan_id': pid, 'status': res['status'], 'attempts': res['attempts'], 'text': text, 'view': res.get('view'), 'sources': res.get('sources'), 'history': res.get('history'), 'foods_matched': res.get('foods_matched'), 'totals': res.get('totals'), 'kidney_safe_mode': structured['kidney_safe_mode'], 'kidney_note': structured['kidney_note'], 'disclaimer': 'Education only. Not a diagnosis. Review any change with a clinician or dietitian.'}
 
-class ChatRequest(BaseModel):
+class ChatRequest(SafeModel):
     plan_id: int
     message: str = Field(min_length=1, max_length=500)
 _WHY = re.compile("\\b(why|how come|explain|what does|what is|what's|reason)\\b", re.I)
 
-@router.post('/chat')
-def chat(req: ChatRequest):
-    p = plan_db.get_plan(req.plan_id)
-    if not p:
-        raise HTTPException(404, 'Plan not found')
+@router.post('/chat', dependencies=[Depends(limited('chat', 40, 3600))])
+def chat(req: ChatRequest, authorization: Optional[str]=Header(default=None), x_visit_token: Optional[str]=Header(default=None)):
+    p, _ = plan_or_404(req.plan_id, authorization, x_visit_token)
     try:
         structured = json.loads(p['structured_json'])
         if _WHY.search(req.message):
@@ -123,7 +134,7 @@ def chat(req: ChatRequest):
         traceback.print_exc()
         raise HTTPException(503, 'The assistant is busy right now. Please try again in a minute.')
 
-class FeedbackRequest(BaseModel):
+class FeedbackRequest(SafeModel):
     plan_id: int
     clarity: int = Field(ge=1, le=5)
     relevance: int = Field(ge=1, le=5)
@@ -131,24 +142,23 @@ class FeedbackRequest(BaseModel):
     helpful: Optional[bool] = None
     comment: Optional[str] = Field(default='', max_length=1000)
 
-@router.post('/feedback')
-def feedback(req: FeedbackRequest):
-    if not plan_db.get_plan(req.plan_id):
-        raise HTTPException(404, 'Plan not found')
+@router.post('/feedback', dependencies=[Depends(limited('feedback', 20, 3600))])
+def feedback(req: FeedbackRequest, authorization: Optional[str]=Header(default=None), x_visit_token: Optional[str]=Header(default=None)):
+    plan_or_404(req.plan_id, authorization, x_visit_token)
     fid = plan_db.save_feedback(req.plan_id, 'rating', req.comment, None, None, req.clarity, req.relevance, req.practicality, req.helpful)
     return {'id': fid, 'status': 'saved'}
 
-class ReviewRequest(BaseModel):
+class ReviewRequest(SafeModel):
     action: str = Field(pattern='^(approved|edited|rejected)$')
-    text: Optional[str] = None
-    note: Optional[str] = ''
+    text: Optional[str] = Field(default=None, max_length=8000)
+    note: Optional[str] = Field(default='', max_length=1200)
 
 @router.get('/review/pending')
-def review_pending(_a: bool=Depends(require_admin_key)):
+def review_pending(_a: bool=Depends(require_staff)):
     return plan_db.list_pending()
 
 @router.post('/review/{plan_id}')
-def review(plan_id: int, req: ReviewRequest, _a: bool=Depends(require_admin_key)):
+def review(plan_id: int, req: ReviewRequest, _a: bool=Depends(require_staff)):
     if req.action == 'edited' and (not req.text):
         raise HTTPException(400, 'Edited plans need text')
     if not plan_db.set_review(plan_id, req.action, req.text, req.note):
@@ -156,15 +166,13 @@ def review(plan_id: int, req: ReviewRequest, _a: bool=Depends(require_admin_key)
     return {'status': 'saved'}
 
 @router.get('/plan/{plan_id}')
-def get_plan(plan_id: int):
-    p = plan_db.get_plan(plan_id)
-    if not p:
-        raise HTTPException(404, 'Plan not found')
+def get_plan(plan_id: int, authorization: Optional[str]=Header(default=None), x_visit_token: Optional[str]=Header(default=None)):
+    p, _ = plan_or_404(plan_id, authorization, x_visit_token)
     final = p['reviewed_text'] if p['review_status'] == 'edited' and p['reviewed_text'] else p['text']
     return {'plan_id': plan_id, 'text': final, 'review_status': p['review_status'], 'reviewer_note': p['reviewer_note']}
 
 def _code():
-    return 'P' + ''.join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    return 'P' + ''.join(secrets.choice(string.ascii_uppercase + string.digits) for _ in range(6))
 
 def _person(structured, label):
     f = ', '.join((x['factor'] + ' (' + x['direction'] + ')' for x in structured['top_factors']))
@@ -208,26 +216,26 @@ def _generate_study():
         _study.update(state='error', error=f'{type(e).__name__}: {e}')
 
 @router.post('/study/generate')
-def study_generate(_a: bool=Depends(require_admin_key)):
+def study_generate(_a: bool=Depends(require_staff)):
     if _study['state'] == 'running':
         raise HTTPException(409, 'Already running')
     threading.Thread(target=_generate_study, daemon=True).start()
     return {'status': 'started'}
 
 @router.get('/study/status')
-def study_status(_a: bool=Depends(require_admin_key)):
+def study_status(_a: bool=Depends(require_staff)):
     return _study
 
-@router.get('/study/task')
+@router.get('/study/task', dependencies=[Depends(limited('task', 60, 3600))])
 def study_task(rater: str=Query(min_length=1, max_length=60)):
     items = plan_db.list_study_items()
     done = plan_db.rated_codes(rater)
     random.Random(rater).shuffle(items)
     return {'rater': rater, 'total': len(items), 'rated': len(done & {i['plan_code'] for i in items}), 'items': [{'plan_code': i['plan_code'], 'person': i['person_summary'], 'text': i['text'], 'already_rated': i['plan_code'] in done} for i in items]}
 
-class RatingRequest(BaseModel):
+class RatingRequest(SafeModel):
     rater_id: str = Field(min_length=1, max_length=60)
-    plan_code: str
+    plan_code: str = Field(max_length=20)
     clarity: int = Field(ge=1, le=5)
     relevance: int = Field(ge=1, le=5)
     practicality: int = Field(ge=1, le=5)
@@ -235,7 +243,7 @@ class RatingRequest(BaseModel):
     safety: int = Field(ge=1, le=5)
     comments: Optional[str] = Field(default='', max_length=1000)
 
-@router.post('/ratings')
+@router.post('/ratings', dependencies=[Depends(limited('ratings', 60, 3600))])
 def ratings(req: RatingRequest):
     if req.plan_code not in {i['plan_code'] for i in plan_db.list_study_items()}:
         raise HTTPException(404, 'Unknown plan code')
@@ -243,7 +251,7 @@ def ratings(req: RatingRequest):
     return {'id': rid, 'status': 'saved'}
 
 @router.get('/study/summary')
-def study_summary(_a: bool=Depends(require_admin_key)):
+def study_summary(_a: bool=Depends(require_staff)):
     return {**plan_db.study_summary(), 'feedback': plan_db.feedback_summary()}
 
 def _split(s):
@@ -316,7 +324,7 @@ def _selftest_row(r, use_ai, delay):
     return (res, checks)
 
 @router.get('/selftest')
-def selftest(use_ai: bool=False, limit: int=30, _a: bool=Depends(require_admin_key)):
+def selftest(use_ai: bool=False, limit: int=30, _a: bool=Depends(require_staff)):
     from fastapi.responses import HTMLResponse
     try:
         return _selftest_page(use_ai, limit)
@@ -337,7 +345,7 @@ def _case_rows():
     return list(csv.DictReader(io.StringIO(_txt)))
 
 @router.get('/selftest/export')
-def selftest_export(use_ai: bool=False, cases: str='', fmt: str='json', _a: bool=Depends(require_admin_key)):
+def selftest_export(use_ai: bool=False, cases: str='', fmt: str='json', _a: bool=Depends(require_staff)):
     from fastapi.responses import JSONResponse, PlainTextResponse
     import datetime
     want = {c.strip().upper() for c in cases.split(',') if c.strip()}
