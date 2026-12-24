@@ -26,11 +26,13 @@ Design rule: **the AI proposes, code decides.** Only the XGBoost model is traine
 ```
 pip install -r requirements.txt
 export DATABASE_URL=postgresql://...      # needs a PostgreSQL database
-export ADMIN_KEY=choose-something-long
+export ADMIN_KEY=choose-something-long        # for scripts, sent as the X-Admin-Key header
+export HUB_ID=choose-an-id HUB_PIN=choose-a-long-pin   # staff sign-in
+export ALLOWED_ORIGINS=http://localhost:8080   # where you serve frontend/ from
 export GROQ_API_KEY=...                   # optional; without it plans fall back to the rule-based builder
 uvicorn app.main:app --reload
 ```
-Open http://127.0.0.1:8000/docs for the interactive API. See `.env.example` for all settings.
+Check http://127.0.0.1:8000/health. The interactive API list is switched off on purpose.
 The risk calculator needs no AI key. AI plans and the free-text diet reader use the Groq API.
 
 ## Front end
@@ -58,3 +60,14 @@ How the data were prepared: 9,254 participants -> 3,398 under 18 removed -> 606 
 
 ## Data and sources
 NHANES 2017-2018 (CDC/NCHS); USDA FNDDS 2017-2018 (USDA ARS); guideline passages from AHA/ACC, KDIGO, Dietary Guidelines for Americans, WHO, NIH ODS, ADA and others (see `app/rag/data/corpus.jsonl` for the source of each passage). Check each source's terms before redistributing the guideline text.
+
+## Security
+
+- **Patient data:** a plan opens only for the signed-in patient it belongs to, or the browser that made it.
+- **Staff routes:** one Care Hub sign-in (ID and PIN, 8-hour token). Everyone else gets a plain 404. With no settings, they stay closed.
+- **Accounts:** 6 to 8 digit PINs, stored hashed; lockout after wrong tries; changing the PIN signs out other devices.
+- **Forms:** every field has a type, range and length limit. Pages escape what people type.
+- **Limits:** per-visitor rate limits, request size limits, and only our own site may call the API from a browser.
+- **Secrets:** kept in environment variables, never in the code. `.env` files are git-ignored.
+
+Tests: `DATABASE_URL=<an empty test database> python -m pytest tests`
