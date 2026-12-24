@@ -17,9 +17,9 @@ button.ghost{background:#fff;color:var(--primary);border:1px solid var(--primary
 </style></head><body>
 <header><div class="wrap"><h1>Care Team</h1><p>Who got what advice, open patient questions, check-ins, and replies. Staff only.</p></div></header>
 <main class="wrap">
-<section class="card" id="gate"><h2>Admin key</h2><p class="muted">Enter the admin key (stored only in this browser).</p><label for="k">Key</label><input type="password" id="k" autocomplete="off"><div class="row"><button id="unlock">Unlock</button></div><div class="err" id="gerr"></div></section>
+<section class="card" id="gate"><h2>Staff sign-in</h2><p class="muted">Use your Care Hub ID and PIN. You stay signed in on this tab only.</p><form id="gform"><label for="gid">ID</label><input type="text" id="gid" autocomplete="username" maxlength="80"><label for="gpin">PIN</label><input type="password" id="gpin" autocomplete="current-password" maxlength="80"><div class="row"><button id="unlock" type="submit">Sign in</button></div></form><div class="err" id="gerr" role="alert"></div></section>
 <div id="app" hidden>
-<div class="tabs"><button id="t1" class="on">Open questions</button><button id="t2">Patients</button><button id="t3">Test the model (CSV)</button><a href="review.html" style="align-self:center;margin-left:8px">Plan review &amp; study</a><button class="ghost" id="lock" style="margin-left:auto">Lock</button></div>
+<div class="tabs"><button id="t1" class="on">Open questions</button><button id="t2">Patients</button><button id="t3">Test the model (CSV)</button><a href="review.html" style="align-self:center;margin-left:8px">Plan review &amp; study</a><button class="ghost" id="lock" style="margin-left:auto">Sign out</button></div>
 <section id="p1"><div class="row" style="margin-top:0"><button class="ghost" id="r1">Refresh</button><label style="margin:0"><input type="checkbox" id="showall"> show answered too</label></div><div id="qlist"></div></section>
 <section id="p2" hidden><div class="row" style="margin-top:0"><button class="ghost" id="r2">Refresh</button></div><div id="plist"></div><div id="pdetail"></div></section>
 <section id="p3" hidden><div class="card"><h2>Check the model against known values</h2><p class="muted">Choose a CSV with a known high-blood-pressure column. Column names can differ (for example age, Age_years, sodium_mg, htn_prob_known); the page shows how each was matched. Up to 6,000 rows. Blank cells are allowed.</p>
@@ -27,13 +27,14 @@ button.ghost{background:#fff;color:var(--primary);border:1px solid var(--primary
 </div></main>
 <script>
 (function(){
-var BACKEND_URL="https://backend-production-b3eff.up.railway.app",SK="pp_admin_key",$=function(i){return document.getElementById(i)};
+try{localStorage.removeItem("pp_admin_key")}catch(e){}   // older versions kept the admin key here
+var BACKEND_URL=((location.hostname==="localhost"||location.hostname==="127.0.0.1")&&new URLSearchParams(location.search).get("api"))||"https://backend-production-b3eff.up.railway.app",SK="pp_hub_token",$=function(i){return document.getElementById(i)};
 function esc(s){var d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML}
-function key(){try{return localStorage.getItem(SK)||""}catch(e){return window.__k||""}}
-function setKey(v){try{localStorage.setItem(SK,v)}catch(e){window.__k=v}}
-function api(path,opt){var sep=path.indexOf("?")>=0?"&":"?";return fetch(BACKEND_URL+path+sep+"key="+encodeURIComponent(key()),opt).then(function(r){if(r.status===401||r.status===403)throw new Error("auth");return r.json().then(function(j){if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:JSON.stringify(j.detail));return j})})}
-function lockOut(m){try{localStorage.removeItem(SK)}catch(e){}window.__k="";$("app").hidden=true;$("gate").hidden=false;$("gerr").textContent=m||""}
-function fail(e){if(e.message==="auth")lockOut("That key was not accepted.");else alert(e.message)}
+function key(){try{return sessionStorage.getItem(SK)||""}catch(e){return window.__k||""}}
+function setKey(v){try{sessionStorage.setItem(SK,v)}catch(e){window.__k=v}}
+function api(path,opt){opt=opt||{};opt.headers=Object.assign({"Authorization":"Bearer "+key()},opt.headers||{});return fetch(BACKEND_URL+path,opt).then(function(r){return r.json().catch(function(){return {}}).then(function(j){if(r.status===401||r.status===403||(r.status===404&&j.detail==="Not Found"))throw new Error("auth");if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:"Please check what you entered.");return j})})}
+function lockOut(m){try{sessionStorage.removeItem(SK)}catch(e){}window.__k="";$("app").hidden=true;$("gate").hidden=false;$("gerr").textContent=m||""}
+function fail(e){if(e.message==="auth")lockOut("Please sign in.");else alert(e.message)}
 function tab(n){[1,2,3].forEach(function(i){$("p"+i).hidden=i!==n;$("t"+i).className=i===n?"on":""})}
 function dt(s){return esc(String(s||"").slice(0,16).replace("T"," "))}
 function loadQ(){var st=$("showall").checked?"all":"open";return api("/clinician/requests?status="+st).then(function(a){
@@ -63,8 +64,8 @@ $("runb").onclick=function(){var f=$("csvf").files[0];if(!f){alert("Choose a CSV
   var h='<h3>Result</h3><p>Rows scored: <b>'+r.rows_scored+'</b> (skipped: '+r.rows_skipped_bad_values+'; blank inputs allowed: '+r.rows_with_blank_inputs_scored_anyway+')<br>Known-value column: <b>'+esc(r.known_value_column||"none found")+'</b><br>Mean model risk: '+r.mean_risk+'</p>';
   if(r.true_positive!==undefined)h+='<table><tr><th></th><th>Model: high</th><th>Model: low</th></tr><tr><td>Known high</td><td>'+r.true_positive+'</td><td>'+r.false_negative+'</td></tr><tr><td>Known low</td><td>'+r.false_positive+'</td><td>'+r.true_negative+'</td></tr></table><p>Sensitivity (known high caught): <b>'+r.sensitivity+'</b> · Specificity: <b>'+r.specificity+'</b> · Accuracy: <b>'+r.accuracy+'</b> · AUC: <b>'+r.auc+'</b></p><p class="muted">'+esc(r.note||"")+'</p>';
   h+='<h3>How your columns were matched</h3><table><tr><th>Model input</th><th>Your column</th><th>How</th></tr>'+Object.keys(r.column_mapping).map(function(k){return '<tr><td>'+k+'</td><td>'+esc(r.column_mapping[k].your_column)+'</td><td>'+esc(r.column_mapping[k].how)+'</td></tr>'}).join("")+'</table>';$("bout").innerHTML=h}).catch(function(e){$("bout").innerHTML='<div class="err">'+esc(e.message)+'</div>'})};rd.readAsText(f)};
-function unlock(){return api("/clinician/requests").then(function(){$("gate").hidden=true;$("app").hidden=false;return loadQ()}).catch(function(e){if(e.message==="auth")lockOut("That key was not accepted.");else $("gerr").textContent=e.message})}
-$("unlock").onclick=function(){setKey($("k").value.trim());unlock()};$("lock").onclick=function(){lockOut("")};
+function unlock(){return api("/clinician/requests").then(function(){$("gate").hidden=true;$("app").hidden=false;return loadQ()}).catch(function(e){if(e.message==="auth")lockOut("Please sign in.");else $("gerr").textContent=e.message})}
+$("gform").onsubmit=function(e){e.preventDefault();$("gerr").textContent="";fetch(BACKEND_URL+"/hub/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:$("gid").value,pin:$("gpin").value})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:"Could not sign in");setKey(j.token);$("gpin").value="";return unlock()})}).catch(function(x){$("gerr").textContent=x.message})};$("lock").onclick=function(){lockOut("")};
 $("t1").onclick=function(){tab(1);loadQ()};$("t2").onclick=function(){tab(2);loadP()};$("t3").onclick=function(){tab(3)};$("r1").onclick=loadQ;$("r2").onclick=loadP;$("showall").onchange=loadQ;
 if(key())unlock();
 })();

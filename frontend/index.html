@@ -1377,6 +1377,7 @@ footer p{font-size:.82rem;}
       "The guidance above follows DASH/AHA recommendations broadly; confirm how it applies to you with a doctor or " +
       "registered dietitian, especially if you take blood pressure medication. This tool covers high blood pressure only; with kidney disease, ask your doctor or a kidney dietitian for a plan of your own.</div>";
     resultsBody.insertAdjacentHTML("beforeend", planPanelHtml()); confetti();
+    visitToken = data.claim_token || null;
     wirePlan(data.id);
     current = RES;
     updateUI();
@@ -1418,8 +1419,15 @@ footer p{font-size:.82rem;}
     }
   })();
 
+  // Proves this browser made the visit, so nobody else can open the plan by guessing its number.
+  var visitToken = null;
+  function visitHeaders(){
+    var h = window.PP_authHeader ? window.PP_authHeader() : {};
+    if (visitToken) h["X-Visit-Token"] = visitToken;
+    return h;
+  }
   function postJson(path, body){
-    return fetch(BACKEND_URL + path, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)})
+    return fetch(BACKEND_URL + path, {method:"POST", headers:Object.assign({"Content-Type":"application/json"}, visitHeaders()), body:JSON.stringify(body)})
       .then(function(res){
         return res.json().catch(function(){ return {}; }).then(function(j){
           if (!res.ok) throw new Error((j && j.detail) ? (typeof j.detail === "string" ? j.detail : "Please check your input.") : ("Server error " + res.status));
@@ -1579,6 +1587,7 @@ footer p{font-size:.82rem;}
           if (r.request_id) saveReq(r.request_id, r.token);
           box.innerHTML = '<div class="plan-err"><b>' + escapeHtml(r.message) + "</b></div>"; return;
         }
+        if (r.visit_token) visitToken = r.visit_token;
         showPlan(r);
         var top = document.getElementById("planBody");
         top.insertAdjacentHTML("beforebegin", '<div class="plan-flag"><b>' + escapeHtml(r.message) + "</b><br>" + (r.adaptations || []).map(escapeHtml).join("<br>") +
@@ -1609,7 +1618,7 @@ footer p{font-size:.82rem;}
     function onReview(){
       var box = document.getElementById("revOut"), b = document.getElementById("revBtn");
       b.disabled = true; box.innerHTML = '<div class="plan-meta">Checking…</div>';
-      fetch(BACKEND_URL + "/plan/" + planId).then(function(r){
+      fetch(BACKEND_URL + "/plan/" + planId, {headers: visitHeaders()}).then(function(r){
         if (!r.ok) throw new Error("Server error " + r.status);
         return r.json();
       }).then(function(p){
@@ -2045,12 +2054,12 @@ footer p{font-size:.82rem;}
         '<div class="tabs"><button type="button" id="tabIn" class="' + (tab === "in" ? "on" : "") + '">Sign in</button><button type="button" id="tabNew" class="' + (tab === "new" ? "on" : "") + '">Create account</button></div>';
       if (tab === "in"){
         h += '<div class="af"><label for="aCode">Patient ID</label><input id="aCode" placeholder="PRIYA-482" autocomplete="username" maxlength="16"></div>' +
-          '<div class="af"><label for="aPin">PIN</label><input id="aPin" type="password" inputmode="numeric" placeholder="4 to 8 digits" autocomplete="current-password" maxlength="8"></div>' +
+          '<div class="af"><label for="aPin">PIN</label><input id="aPin" type="password" inputmode="numeric" placeholder="Your PIN" autocomplete="current-password" maxlength="8"></div>' +
           '<button type="button" class="btnx block" id="aGo">Sign in</button>' +
           '<div class="amsg" id="aMsg"></div><div style="margin-top:8px"><button type="button" class="linkbtn" id="aForgot">Forgot your ID or PIN?</button></div><div id="aRec"></div>';
       } else {
         h += '<div class="af"><label for="nName">Your first name</label><input id="nName" placeholder="Priya" maxlength="30" autocomplete="given-name"></div>' +
-          '<div class="af"><label for="nPin">Choose a PIN</label><input id="nPin" type="password" inputmode="numeric" placeholder="4 to 8 digits" autocomplete="new-password" maxlength="8"></div>' +
+          '<div class="af"><label for="nPin">Choose a PIN</label><input id="nPin" type="password" inputmode="numeric" placeholder="6 to 8 digits" autocomplete="new-password" maxlength="8"></div>' +
           '<div class="af"><label for="nMail">Email (optional)</label><input id="nMail" type="email" placeholder="you@example.com" maxlength="254" autocomplete="email"></div>' +
           '<button type="button" class="btnx block" id="nGo">Create my account</button><div class="amsg" id="aMsg"></div>';
       }
@@ -2084,7 +2093,7 @@ footer p{font-size:.82rem;}
   function doCreate(){
     var pin = $("nPin").value.trim(), nm = $("nName").value.trim(), em = $("nMail").value.trim();
     if (!nm) return amsg("Please add your first name.", true);
-    if (!/^[0-9]{4,8}$/.test(pin)) return amsg("The PIN must be 4 to 8 digits.", true);
+    if (!/^[0-9]{6,8}$/.test(pin)) return amsg("The PIN must be 6 to 8 digits.", true);
     amsg("Creating your account…");
     post("/account/register", {pin:pin, display_name:nm, email:em || null}).then(function(j){
       store({token:j.token, code:j.patient_code, name:j.display_name});
@@ -2447,11 +2456,11 @@ footer p{font-size:.82rem;}
     box.innerHTML = '<div class="setgrid">' +
       '<div class="box"><h4>Recovery email</h4><div class="small">Lets you get your ID or a PIN reset code if you forget. Used for nothing else.</div><div class="af"><input id="seMail" type="email" placeholder="Your email" maxlength="254"></div><button type="button" class="btnx alt" id="seGo">Save email</button></div>' +
       '<div class="box"><h4>New recovery key</h4><div class="small">Makes a fresh key. The old one stops working.</div><div class="af"><input id="nkPin" type="password" inputmode="numeric" placeholder="Your PIN" maxlength="8"></div><button type="button" class="btnx alt" id="nkGo">Make a new key</button></div>' +
-      '<div class="box"><h4>Change PIN</h4><div class="small">Use 4 to 8 digits.</div><div class="af"><input id="cpOld" type="password" inputmode="numeric" placeholder="Old PIN" maxlength="8"></div><div class="af"><input id="cpNew" type="password" inputmode="numeric" placeholder="New PIN" maxlength="8"></div><button type="button" class="btnx alt" id="cpGo">Change PIN</button></div></div>';
+      '<div class="box"><h4>Change PIN</h4><div class="small">Use 6 to 8 digits. This signs out your other devices.</div><div class="af"><input id="cpOld" type="password" inputmode="numeric" placeholder="Old PIN" maxlength="8"></div><div class="af"><input id="cpNew" type="password" inputmode="numeric" placeholder="New PIN" maxlength="8"></div><button type="button" class="btnx alt" id="cpGo">Change PIN</button></div></div>';
     var v = function(id){ return $(id).value.trim(); };
     $("seGo").onclick = function(){ post("/account/set-email", {email:v("seMail")}).then(function(){ dmsg("Email saved."); }).catch(function(e){ dmsg(esc(e.message), true); }); };
     $("nkGo").onclick = function(){ post("/account/new-recovery-key", {pin:v("nkPin")}).then(function(j){ dmsg('<b>Your new recovery key</b> (the old one no longer works)<br><span class="code">' + esc(j.recovery_key) + '</span><br><b>Write it down.</b> It is shown only once.'); }).catch(function(e){ dmsg(esc(e.message), true); }); };
-    $("cpGo").onclick = function(){ post("/account/change-pin", {old_pin:v("cpOld"), new_pin:v("cpNew")}).then(function(){ dmsg("PIN changed."); }).catch(function(e){ dmsg(esc(e.message), true); }); };
+    $("cpGo").onclick = function(){ post("/account/change-pin", {old_pin:v("cpOld"), new_pin:v("cpNew")}).then(function(j){ store(Object.assign({}, acct, {token:j.token})); dmsg("PIN changed."); }).catch(function(e){ dmsg(esc(e.message), true); }); };
   }
 
   window.PP_afterResults = function(data){
@@ -2466,11 +2475,11 @@ footer p{font-size:.82rem;}
     if (!data.id || !data.claim_token) return;
     var d = document.createElement("div"); d.className = "savebox";
     d.innerHTML = '<h3>Save this result?</h3><div class="small">Make a free ID and PIN. Your profile, this check-in and any plan are saved for next time, so you never retype your basics.</div>' +
-      '<div class="row"><input id="saveNew" type="password" inputmode="numeric" placeholder="Choose a 4–8 digit PIN" maxlength="8"><input id="saveMail" type="email" placeholder="Email (optional, for recovery)" maxlength="254" style="width:220px"><button type="button" class="btnx" id="saveBtn" style="padding:11px 18px">Create ID and save</button></div><div class="msg" id="saveMsg"></div>';
+      '<div class="row"><input id="saveNew" type="password" inputmode="numeric" placeholder="Choose a 6–8 digit PIN" maxlength="8"><input id="saveMail" type="email" placeholder="Email (optional, for recovery)" maxlength="254" style="width:220px"><button type="button" class="btnx" id="saveBtn" style="padding:11px 18px">Create ID and save</button></div><div class="msg" id="saveMsg"></div>';
     rb.insertBefore(d, rb.firstChild);
     $("saveBtn").onclick = function(){
       var pin = $("saveNew").value.trim(), m = $("saveMsg");
-      if (!/^[0-9]{4,8}$/.test(pin)){ m.textContent = "The PIN must be 4 to 8 digits."; m.className = "msg err"; return; }
+      if (!/^[0-9]{6,8}$/.test(pin)){ m.textContent = "The PIN must be 6 to 8 digits."; m.className = "msg err"; return; }
       var nm = ($("personName") || {}).value || "", em2 = (($("saveMail") || {}).value || "").trim();
       post("/account/register", {pin:pin, display_name:nm.trim().split(/\s+/)[0] || null, email:em2 || null}).then(function(j){
         store({token:j.token, code:j.patient_code, name:j.display_name});

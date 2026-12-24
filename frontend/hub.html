@@ -142,6 +142,8 @@ td.cell.open{white-space:pre-wrap;word-break:break-word;max-width:520px}
    <h2>Overview</h2>
    <div class="cards" id="stats"></div>
    <div class="card"><h3>Needs attention</h3><div id="attn" class="muted">Loading…</div></div>
+   <div class="card"><h3>Staff tools</h3><p class="muted">These need this sign-in. Links to them no longer work without it.</p>
+    <div class="row" id="tools"><button class="ghost small" data-get="/selftest" data-as="selftest.html">Self-test report</button><button class="ghost small" data-get="/selftest/export?fmt=md" data-as="selftest-plans.md">Self-test plans</button><button class="ghost small" data-get="/eval/export.csv" data-as="evaluation.csv">Evaluation CSV</button><a href="clinician.html">Care team page</a><a href="review.html">Plan review and study</a><a href="dashboard.html">Assessments</a></div></div>
   </section>
 
   <!-- Patients -->
@@ -204,8 +206,10 @@ function toast(m){var t=$("toast");t.textContent=m;t.hidden=false;clearTimeout(t
 function api(path,opt){
   opt=opt||{};opt.headers=Object.assign({"Authorization":"Bearer "+tok()},opt.headers||{});
   return fetch(BACKEND_URL+path,opt).then(function(r){
-    if(r.status===401&&path!=="/hub/login"){signOut("Please sign in again.");throw new Error("auth")}
-    return r});
+    if(r.status!==401&&r.status!==404)return r;
+    return r.clone().json().catch(function(){return {}}).then(function(j){
+      if(r.status===401||j.detail==="Not Found"){signOut("Please sign in again.");throw new Error("auth")}
+      return r})});
 }
 function jget(path){return api(path).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(j.detail||"Error");return j})})}
 function jpost(path,body){return api(path,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:"Could not save");return j})})}
@@ -261,6 +265,12 @@ function loadOverview(){
       :'<span class="ok">Nothing waiting. All clear.</span>';
   }).catch(function(){});
 }
+$("tools").addEventListener("click",function(e){
+  var t=e.target.closest("button[data-get]");if(!t)return;t.disabled=true;toast("Preparing the file…");
+  api(t.getAttribute("data-get")).then(function(r){if(!r.ok)throw new Error("Download failed");return r.blob()}).then(function(b){
+    var a=document.createElement("a");a.href=URL.createObjectURL(b);a.download=t.getAttribute("data-as");document.body.appendChild(a);a.click();a.remove();setTimeout(function(){URL.revokeObjectURL(a.href)},2000)})
+  .catch(function(x){toast(x.message)}).then(function(){t.disabled=false});
+});
 $("stats").addEventListener("click",function(e){var b=e.target.closest("[data-go]");if(b)show(b.getAttribute("data-go"))});
 
 /* ---------- patients ---------- */

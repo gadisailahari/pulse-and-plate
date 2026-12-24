@@ -15,9 +15,9 @@ button.ghost{background:#fff;color:var(--primary);border:1px solid var(--primary
 </style></head><body>
 <header><div class="wrap"><h1>Review &amp; Study Admin</h1><p>Clinician review of checked plans, and control of the 3-system rating study.</p></div></header>
 <main class="wrap">
-<section class="card" id="gate"><h2>Admin key</h2><p class="muted">Enter the admin key (stored only in this browser).</p><label for="k">Key</label><input type="password" id="k" autocomplete="off"><div class="row"><button id="unlock">Unlock</button></div><div class="err" id="gerr"></div></section>
+<section class="card" id="gate"><h2>Staff sign-in</h2><p class="muted">Use your Care Hub ID and PIN. You stay signed in on this tab only.</p><form id="gform"><label for="gid">ID</label><input type="text" id="gid" autocomplete="username" maxlength="80"><label for="gpin">PIN</label><input type="password" id="gpin" autocomplete="current-password" maxlength="80"><div class="row"><button id="unlock" type="submit">Sign in</button></div></form><div class="err" id="gerr" role="alert"></div></section>
 <div id="app" hidden>
-<div class="tabs"><a href="clinician.html" style="align-self:center;margin-right:8px">Care team (patients, questions)</a><button id="t1" class="on">Plans to review</button><button id="t2">Rating study</button><button class="ghost" id="lock" style="margin-left:auto">Lock</button></div>
+<div class="tabs"><a href="clinician.html" style="align-self:center;margin-right:8px">Care team (patients, questions)</a><button id="t1" class="on">Plans to review</button><button id="t2">Rating study</button><button class="ghost" id="lock" style="margin-left:auto">Sign out</button></div>
 <section id="p1"><div class="muted" id="pcount"></div><div id="plist"></div></section>
 <section id="p2" hidden><div class="card"><h2>Generate study plans</h2><p class="muted">Creates plans for each test scenario with all three systems (template, LLM alone, LLM + RAG + checker). This replaces any existing study plans and takes a few minutes.</p>
 <div class="row"><button id="gen" class="danger">Generate / regenerate</button><button class="ghost" id="stat">Refresh status</button></div><pre id="sstat" class="plantext"></pre></div>
@@ -25,13 +25,14 @@ button.ghost{background:#fff;color:var(--primary);border:1px solid var(--primary
 </div></main>
 <script>
 (function(){
-var BACKEND_URL="https://backend-production-b3eff.up.railway.app",SK="pp_admin_key",$=function(i){return document.getElementById(i)};
+try{localStorage.removeItem("pp_admin_key")}catch(e){}   // older versions kept the admin key here
+var BACKEND_URL=((location.hostname==="localhost"||location.hostname==="127.0.0.1")&&new URLSearchParams(location.search).get("api"))||"https://backend-production-b3eff.up.railway.app",SK="pp_hub_token",$=function(i){return document.getElementById(i)};
 function esc(s){var d=document.createElement("div");d.textContent=s==null?"":s;return d.innerHTML}
-function key(){try{return localStorage.getItem(SK)||""}catch(e){return window.__k||""}}
-function setKey(v){try{localStorage.setItem(SK,v)}catch(e){window.__k=v}}
-function api(path,opt){var sep=path.indexOf("?")>=0?"&":"?";return fetch(BACKEND_URL+path+sep+"key="+encodeURIComponent(key()),opt).then(function(r){if(r.status===401||r.status===403)throw new Error("auth");if(!r.ok)return r.text().then(function(t){throw new Error(r.status+" "+t)});return r.json()})}
-function lockOut(m){try{localStorage.removeItem(SK)}catch(e){}window.__k="";$("app").hidden=true;$("gate").hidden=false;$("gerr").textContent=m||""}
-function fail(e){if(e.message==="auth")lockOut("That key was not accepted.");else alert(e.message)}
+function key(){try{return sessionStorage.getItem(SK)||""}catch(e){return window.__k||""}}
+function setKey(v){try{sessionStorage.setItem(SK,v)}catch(e){window.__k=v}}
+function api(path,opt){opt=opt||{};opt.headers=Object.assign({"Authorization":"Bearer "+key()},opt.headers||{});return fetch(BACKEND_URL+path,opt).then(function(r){return r.json().catch(function(){return {}}).then(function(j){if(r.status===401||r.status===403||(r.status===404&&j.detail==="Not Found"))throw new Error("auth");if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:"Please check what you entered.");return j})})}
+function lockOut(m){try{sessionStorage.removeItem(SK)}catch(e){}window.__k="";$("app").hidden=true;$("gate").hidden=false;$("gerr").textContent=m||""}
+function fail(e){if(e.message==="auth")lockOut("Please sign in.");else alert(e.message)}
 function tab(n){$("p1").hidden=n!==1;$("p2").hidden=n!==2;$("t1").className=n===1?"on":"";$("t2").className=n===2?"on":""}
 function loadPending(){return api("/review/pending").then(function(a){
  $("pcount").textContent=a.length+" plan(s) waiting for review (checker-approved, not yet human-reviewed).";
@@ -40,8 +41,8 @@ function loadPending(){return api("/review/pending").then(function(a){
 $("plist").onclick=function(e){var b=e.target.closest("button[data-a]");if(!b)return;var c=b.closest(".card"),id=c.getAttribute("data-id"),a=b.getAttribute("data-a");
  var body={action:a,note:c.querySelector(".note").value};if(a==="edited")body.text=c.querySelector(".edit").value;
  api("/review/"+id,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)}).then(loadPending).catch(fail)};
-function unlock(){return api("/review/pending").then(function(){$("gate").hidden=true;$("app").hidden=false;return loadPending()}).catch(function(e){if(e.message==="auth")lockOut("That key was not accepted.");else $("gerr").textContent=e.message})}
-$("unlock").onclick=function(){setKey($("k").value.trim());unlock()};
+function unlock(){return api("/review/pending").then(function(){$("gate").hidden=true;$("app").hidden=false;return loadPending()}).catch(function(e){if(e.message==="auth")lockOut("Please sign in.");else $("gerr").textContent=e.message})}
+$("gform").onsubmit=function(e){e.preventDefault();$("gerr").textContent="";fetch(BACKEND_URL+"/hub/login",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:$("gid").value,pin:$("gpin").value})}).then(function(r){return r.json().then(function(j){if(!r.ok)throw new Error(typeof j.detail==="string"?j.detail:"Could not sign in");setKey(j.token);$("gpin").value="";return unlock()})}).catch(function(x){$("gerr").textContent=x.message})};
 $("lock").onclick=function(){lockOut("")};$("t1").onclick=function(){tab(1)};$("t2").onclick=function(){tab(2);status()};
 function status(){return api("/study/status").then(function(s){$("sstat").textContent=JSON.stringify(s,null,2)}).catch(fail)}
 $("stat").onclick=status;
